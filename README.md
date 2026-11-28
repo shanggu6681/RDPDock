@@ -1,5 +1,17 @@
 # RDPDock
+## 界面预览
 
+### 连接管理
+
+集中管理远程连接，支持分组、搜索、自定义封面和批量连接。
+
+![RDP Dock 连接管理主界面](docs/screenshots/main-window.png)
+
+### 远程桌面全屏
+
+双击连接即可进入全屏，支持 1 / 4 / 9 画面布局和快捷切换。
+
+![RDP Dock 远程桌面全屏](docs/screenshots/fullscreen-remote.png)
 **一款简洁、高效的 Windows 远程桌面连接管理器。**
 
 RDP Dock 可以将多个远程桌面集中到一个界面中管理，通过分组、搜索和连接封面快速找到目标，并支持单画面、四画面、九画面和全屏模式。
