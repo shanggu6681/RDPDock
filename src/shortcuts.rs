@@ -9,7 +9,8 @@ pub const REFRESH: usize = 11;
 pub const MINIMIZE: usize = 12;
 pub const RESTORE: usize = 13;
 pub const DISCONNECT: usize = 14;
-pub const COUNT: usize = 15;
+pub const CONNECTION_BAR: usize = 15;
+pub const COUNT: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hotkey {
@@ -206,6 +207,7 @@ impl Default for ShortcutSettings {
                 Hotkey::new(control, 0x61),
                 Hotkey::new(control, 0x62),
                 Hotkey::new(control, 0x63),
+                Hotkey::new(control, 0x64),
             ],
         }
     }
@@ -259,11 +261,12 @@ impl ShortcutSettings {
         }
     }
 
-    pub fn session_bindings(&self) -> [Hotkey; 3] {
+    pub fn session_bindings(&self) -> [Hotkey; 4] {
         [
             self.values[MINIMIZE],
             self.values[RESTORE],
             self.values[DISCONNECT],
+            self.values[CONNECTION_BAR],
         ]
     }
 }
@@ -285,6 +288,7 @@ pub fn label(index: usize) -> &'static str {
         MINIMIZE => "远程：最小化",
         RESTORE => "远程：全屏 / 还原",
         DISCONNECT => "远程：断开连接",
+        CONNECTION_BAR => "远程：显示连接栏",
         _ => "",
     }
 }
@@ -305,6 +309,7 @@ const STORAGE_KEYS: [&str; COUNT] = [
     "shortcut minimize",
     "shortcut restore",
     "shortcut disconnect",
+    "shortcut connection bar",
 ];
 
 #[cfg(test)]

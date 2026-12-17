@@ -11,7 +11,6 @@ pub type HBRUSH = isize;
 pub type HFONT = isize;
 pub type HGDIOBJ = isize;
 pub type HDC = isize;
-pub type HHOOK = isize;
 pub type WPARAM = usize;
 pub type LPARAM = isize;
 pub type LRESULT = isize;
@@ -68,12 +67,14 @@ pub const SW_MAXIMIZE: i32 = 3;
 pub const SW_MINIMIZE: i32 = 6;
 pub const SW_RESTORE: i32 = 9;
 pub const SWP_NOSIZE: u32 = 0x0001;
+pub const SWP_NOMOVE: u32 = 0x0002;
 pub const SWP_NOZORDER: u32 = 0x0004;
 pub const SWP_NOACTIVATE: u32 = 0x0010;
 pub const SWP_FRAMECHANGED: u32 = 0x0020;
 pub const SWP_SHOWWINDOW: u32 = 0x0040;
 pub const SWP_NOSENDCHANGING: u32 = 0x0400;
 pub const WM_APP: u32 = 0x8000;
+pub const SM_CYSCREEN: i32 = 1;
 pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_DESTROY: u32 = 0x0002;
 pub const WM_COMMAND: u32 = 0x0111;
@@ -86,6 +87,11 @@ pub const WM_DRAWITEM: u32 = 0x002B;
 pub const WM_ERASEBKGND: u32 = 0x0014;
 pub const WM_GETMINMAXINFO: u32 = 0x0024;
 pub const WM_HOTKEY: u32 = 0x0312;
+pub const WM_POWERBROADCAST: u32 = 0x0218;
+pub const PBT_APMSUSPEND: u32 = 0x0004;
+pub const PBT_APMRESUMESUSPEND: u32 = 0x0007;
+pub const PBT_APMRESUMEAUTOMATIC: u32 = 0x0012;
+pub const ERROR_ALREADY_EXISTS: u32 = 183;
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_SYSKEYDOWN: u32 = 0x0104;
 pub const WM_PAINT: u32 = 0x000F;
@@ -101,6 +107,7 @@ pub const LB_GETITEMDATA: u32 = 0x0199;
 pub const LB_ITEMFROMPOINT: u32 = 0x01A9;
 pub const LB_RESETCONTENT: u32 = 0x0184;
 pub const LB_SETCURSEL: u32 = 0x0186;
+pub const LB_SETTOPINDEX: u32 = 0x0197;
 pub const LB_SETITEMDATA: u32 = 0x019A;
 pub const LB_SETITEMHEIGHT: u32 = 0x01A0;
 pub const LBN_DBLCLK: u32 = 2;
@@ -121,7 +128,10 @@ pub const MB_ICONINFORMATION: u32 = 0x40;
 pub const IDC_ARROW: isize = 32512;
 pub const IDI_APPLICATION: isize = 32512;
 pub const GWLP_USERDATA: i32 = -21;
+pub const GW_CHILD: u32 = 5;
+pub const GW_HWNDNEXT: u32 = 2;
 pub const SIZE_RESTORED: usize = 0;
+pub const SIZE_MINIMIZED: usize = 1;
 pub const GWL_STYLE: i32 = -16;
 pub const GWL_EXSTYLE: i32 = -20;
 pub const GW_OWNER: u32 = 4;
@@ -139,8 +149,6 @@ pub const ODT_BUTTON: u32 = 4;
 pub const ODS_SELECTED: u32 = 0x0001;
 pub const ODS_DISABLED: u32 = 0x0004;
 pub const TH32CS_SNAPPROCESS: u32 = 0x00000002;
-pub const WH_KEYBOARD_LL: i32 = 13;
-pub const LLKHF_REPEATED: u32 = 0x10;
 pub const MONITOR_DEFAULTTONEAREST: u32 = 2;
 pub const MOD_ALT: u32 = 0x0001;
 pub const MOD_CONTROL: u32 = 0x0002;
@@ -404,16 +412,6 @@ impl Default for BITMAPINFO {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-pub struct KBDLLHOOKSTRUCT {
-    pub vkCode: u32,
-    pub scanCode: u32,
-    pub flags: u32,
-    pub time: u32,
-    pub dwExtraInfo: usize,
-}
-
-#[repr(C)]
 pub struct PROCESSENTRY32W {
     pub dwSize: u32,
     pub cntUsage: u32,
@@ -445,7 +443,6 @@ impl Default for PROCESSENTRY32W {
 }
 
 pub type EnumWindowsProc = Option<unsafe extern "system" fn(HWND, LPARAM) -> BOOL>;
-pub type HookProc = Option<unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT>;
 
 #[link(name = "shell32")]
 extern "system" {
@@ -492,6 +489,9 @@ extern "system" {
     pub fn GetWindowLongPtrW(window: HWND, index: i32) -> isize;
     pub fn SetParent(window: HWND, parent: HWND) -> HWND;
     pub fn GetParent(window: HWND) -> HWND;
+    pub fn SetPropW(window: HWND, name: *const u16, value: *mut c_void) -> BOOL;
+    pub fn GetPropW(window: HWND, name: *const u16) -> *mut c_void;
+    pub fn RemovePropW(window: HWND, name: *const u16) -> *mut c_void;
     pub fn MapWindowPoints(windowFrom: HWND, windowTo: HWND, points: *mut POINT, count: u32)
         -> i32;
     pub fn LoadIconW(instance: HINSTANCE, name: *const u16) -> HICON;
@@ -511,7 +511,9 @@ extern "system" {
     pub fn UpdateWindow(window: HWND) -> BOOL;
     pub fn InvalidateRect(window: HWND, rect: *const RECT, erase: BOOL) -> BOOL;
     pub fn IsZoomed(window: HWND) -> BOOL;
+    pub fn IsIconic(window: HWND) -> BOOL;
     pub fn IsWindow(window: HWND) -> BOOL;
+    pub fn IsWindowVisible(window: HWND) -> BOOL;
     pub fn GetWindowPlacement(window: HWND, placement: *mut WINDOWPLACEMENT) -> BOOL;
     pub fn SetWindowPlacement(window: HWND, placement: *const WINDOWPLACEMENT) -> BOOL;
     pub fn GetWindowRect(window: HWND, rect: *mut RECT) -> BOOL;
@@ -520,6 +522,7 @@ extern "system" {
     pub fn GetDlgItem(window: HWND, id: i32) -> HWND;
     pub fn EnableWindow(window: HWND, enable: BOOL) -> BOOL;
     pub fn SetForegroundWindow(window: HWND) -> BOOL;
+    pub fn BringWindowToTop(window: HWND) -> BOOL;
     pub fn SetFocus(window: HWND) -> HWND;
     pub fn GetWindow(window: HWND, command: u32) -> HWND;
     pub fn GetDlgCtrlID(window: HWND) -> i32;
@@ -536,6 +539,8 @@ extern "system" {
     pub fn SetWindowTextW(window: HWND, text: *const u16) -> BOOL;
     pub fn EnumWindows(callback: EnumWindowsProc, parameter: LPARAM) -> BOOL;
     pub fn GetWindowThreadProcessId(window: HWND, processId: *mut u32) -> u32;
+    pub fn GetForegroundWindow() -> HWND;
+    pub fn AttachThreadInput(idAttach: u32, idAttachTo: u32, fAttach: BOOL) -> BOOL;
     pub fn GetClassNameW(window: HWND, name: *mut u16, max: i32) -> i32;
     pub fn TrackPopupMenu(
         menu: HMENU,
@@ -551,6 +556,7 @@ extern "system" {
     pub fn DestroyMenu(menu: HMENU) -> BOOL;
     pub fn ScreenToClient(window: HWND, point: *mut POINT) -> BOOL;
     pub fn GetCursorPos(point: *mut POINT) -> BOOL;
+    pub fn GetSystemMetrics(index: i32) -> i32;
     pub fn SetTimer(
         window: HWND,
         id: usize,
@@ -560,14 +566,6 @@ extern "system" {
     pub fn GetAsyncKeyState(key: i32) -> i16;
     pub fn RegisterHotKey(window: HWND, id: i32, modifiers: u32, key: u32) -> BOOL;
     pub fn UnregisterHotKey(window: HWND, id: i32) -> BOOL;
-    pub fn SetWindowsHookExW(
-        hookType: i32,
-        callback: HookProc,
-        instance: HINSTANCE,
-        threadId: u32,
-    ) -> HHOOK;
-    pub fn UnhookWindowsHookEx(hook: HHOOK) -> BOOL;
-    pub fn CallNextHookEx(hook: HHOOK, code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
     pub fn MonitorFromWindow(window: HWND, flags: u32) -> isize;
     pub fn GetMonitorInfoW(monitor: isize, info: *mut MONITORINFO) -> BOOL;
 }
@@ -614,10 +612,17 @@ extern "system" {
 #[link(name = "kernel32")]
 extern "system" {
     pub fn GetModuleHandleW(name: *const u16) -> HINSTANCE;
+    pub fn GetCurrentThreadId() -> u32;
+    pub fn GetLastError() -> u32;
+    pub fn CreateMutexW(attributes: *const c_void, owner: BOOL, name: *const u16) -> isize;
     pub fn CreateToolhelp32Snapshot(flags: u32, processId: u32) -> isize;
     pub fn Process32FirstW(snapshot: isize, entry: *mut PROCESSENTRY32W) -> BOOL;
     pub fn Process32NextW(snapshot: isize, entry: *mut PROCESSENTRY32W) -> BOOL;
     pub fn CloseHandle(handle: isize) -> BOOL;
+}
+
+#[link(name = "psapi")]
+extern "system" {
 }
 
 pub fn MAKELPARAM(low: i16, high: i16) -> LPARAM {

@@ -9,6 +9,7 @@ use image::RgbaImage;
 
 use crate::model::Connection;
 use crate::repository::{AppSettings, Repository};
+use crate::bar;
 use crate::session;
 use crate::shortcuts::{self, Hotkey, ShortcutSettings, COUNT};
 
@@ -53,6 +54,8 @@ const ID_VIEW_NINE: i32 = 119;
 const ID_VIEW_FULLSCREEN: i32 = 120;
 const ID_DONATE_CLOSE: i32 = 123;
 const WM_REMOTE_CONTEXT: u32 = WM_APP + 6;
+/// 显示窗口但不抢焦点（全屏里把主窗口叫回来时用）。
+const SW_SHOWNOACTIVATE: i32 = 4;
 const ID_SHORTCUT_FIRST: i32 = 401;
 const ID_SHORTCUT_LABEL_FIRST: i32 = 501;
 const ID_SHORTCUT_SAVE: i32 = 451;
@@ -62,6 +65,8 @@ const ID_SHORTCUT_ERROR: i32 = 454;
 const ID_SHORTCUT_HINT: i32 = 455;
 const ID_SHORTCUT_GROUP: i32 = 456;
 const ID_SHORTCUT_TITLE: i32 = 457;
+const ID_CONTROL_POSITION_TOP: i32 = 461;
+const ID_CONTROL_POSITION_BOTTOM: i32 = 462;
 const ID_NAME: i32 = 201;
 const ID_ADDRESS: i32 = 202;
 const ID_GROUP_EDIT: i32 = 203;
@@ -73,6 +78,7 @@ const ID_SAVE: i32 = 301;
 const ID_CANCEL: i32 = 302;
 const ID_DELETE: i32 = 303;
 const ID_ADVANCED: i32 = 304;
+const RDPDOCK_APP_PROPERTY: &[u16] = &[82, 68, 80, 68, 111, 99, 107, 65, 112, 112, 0];
 
 const COLOR_BG: COLORREF = rgb(246, 248, 252);
 const COLOR_WHITE: COLORREF = rgb(255, 255, 255);
@@ -84,6 +90,22 @@ const COLOR_SOFT_BLUE: COLORREF = rgb(232, 241, 255);
 const COLOR_LINE: COLORREF = rgb(225, 231, 240);
 const COLOR_BLACK: COLORREF = rgb(12, 16, 22);
 const DONATE_URL: &str = "https://shanggu6681.github.io/donation-page/";
+
+fn trace_ui(text: &str) {
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(std::env::temp_dir().join("rdpdock-ui-trace.log"))
+    {
+        let _ = writeln!(file, "[{ms}] {text}");
+    }
+}
 
 const fn rgb(red: u8, green: u8, blue: u8) -> COLORREF {
     (red as u32) | ((green as u32) << 8) | ((blue as u32) << 16)
@@ -138,6 +160,10 @@ struct RemoteTile {
     host: HWND,
     session: HWND,
     previous_proc: isize,
+    child_style: u32,
+    child_exstyle: u32,
+    /// 连接栏上显示的短名（如 2.237）。
+    label: String,
 }
 
 struct EditorState {
@@ -159,6 +185,7 @@ struct ShortcutSettingsState {
     values: ShortcutSettings,
     recording: i32,
     error: HWND,
+    remote_controls_bottom: bool,
 }
 
 struct App {
@@ -191,6 +218,9 @@ struct App {
     view_four: HWND,
     view_nine: HWND,
     view_fullscreen: HWND,
+    connection_bar: HWND,
+    /// 连接栏「应该」在显示（用户没有主动点收起）。定时器据此把被意外隐藏/压住的栏找回来。
+    bar_expected: bool,
     font: HFONT,
     bold_font: HFONT,
     button_font: HFONT,
@@ -284,6 +314,8 @@ impl App {
             view_four: 0,
             view_nine: 0,
             view_fullscreen: 0,
+            connection_bar: 0,
+            bar_expected: false,
             font,
             bold_font,
             button_font,
@@ -317,6 +349,12 @@ impl App {
             image_cache: HashMap::new(),
         };
         app.create_controls();
+        // 自绘连接栏（mstsc 在窗口模式下不会创建自己的连接栏，只能我们自己画一条）。
+        app.connection_bar = bar::create(window, hinstance, button_font);
+        // 跟随设置里的「控制条位置」：底部靠左 / 顶部居中。
+        bar::set_bottom(app.settings.remote_controls_bottom);
+        // 连接快捷键全局生效：远程画面/网格全屏在前台时，不点主界面也能按 Ctrl+1/2/3。
+        session::register_connect_hotkeys(window, &app.settings.shortcuts);
         let icon = LoadIconW(hinstance, 1usize as *const u16);
         let icon = if icon != 0 {
             icon
@@ -452,7 +490,7 @@ impl App {
         );
         self.section_hint = self.control(
             STATIC_CLASS,
-            "双击连接并全屏 · 右键更多",
+            "双击全屏 · 右键更多",
             WS_CHILD | WS_VISIBLE,
             ID_SECTION_HINT,
             false,
@@ -590,11 +628,25 @@ impl App {
         let height = rect.bottom - rect.top;
         if self.fullscreen {
             self.layout_remote();
+            // 只有单画面全屏才有连接栏；4/9 网格时收起。
+            // 注意必须用 fullscreen_single_tile：从管理界面点「全屏」进入时
+            // fullscreen_tile 是 None，但实际就是单画面全屏，用 is_none() 会把栏 hide 掉。
+            if self.fullscreen_single_tile().is_none() {
+                if self.bar_expected {
+                    trace_ui("bar hide layout:grid");
+                }
+                self.bar_expected = false;
+                bar::hide(self.connection_bar);
+            }
             let _ = InvalidateRect(self.window, std::ptr::null(), 1);
             return;
         }
+        if self.bar_expected {
+            trace_ui("bar hide layout:manager");
+        }
+        self.bar_expected = false;
+        bar::hide(self.connection_bar);
         self.show_manager_controls(true);
-        self.show_remote_controls(false);
         let sidebar_width = 108;
         let content_x = 128;
         let _ = MoveWindow(self.title, 20, 10, 260, 34, 1);
@@ -657,6 +709,7 @@ impl App {
 
     unsafe fn layout_card_previews(&self) {
         for tile in &self.remote_tiles {
+            self.set_session_top_level(tile, false);
             let Some(row) = self.visible.iter().position(|index| *index == tile.index) else {
                 let _ = ShowWindow(tile.host, SW_HIDE);
                 continue;
@@ -703,6 +756,15 @@ impl App {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             if tile.session != 0 {
+                // 从全屏/最小化回来时窗口可能还处于最小化态，SW_SHOW 拉不起来。
+                let _ = ShowWindow(
+                    tile.session,
+                    if IsIconic(tile.session) != 0 {
+                        SW_RESTORE
+                    } else {
+                        SW_SHOW
+                    },
+                );
                 let style = GetWindowLongPtrW(tile.session, GWL_STYLE) as u32;
                 let _ = SetWindowLongPtrW(
                     tile.session,
@@ -722,9 +784,59 @@ impl App {
         }
     }
 
+    /// 找到某个连接在卡片列表中的位置（列表句柄 + 相对主窗口的矩形）。
+    unsafe fn card_rect(&self, index: usize) -> Option<(HWND, i32, i32, i32, i32)> {
+        let row = self.visible.iter().position(|value| *value == index)?;
+        let list = if row % 2 == 0 { self.cards } else { self.cards_right };
+        let item = row / 2;
+        let mut item_rect = RECT::default();
+        if SendMessageW(
+            list,
+            LB_GETITEMRECT,
+            item,
+            &mut item_rect as *mut RECT as isize,
+        ) == 0
+        {
+            return None;
+        }
+        let mut points = [
+            POINT {
+                x: item_rect.left,
+                y: item_rect.top,
+            },
+            POINT {
+                x: item_rect.right,
+                y: item_rect.bottom,
+            },
+        ];
+        MapWindowPoints(list, self.window, points.as_mut_ptr(), 2);
+        Some((
+            list,
+            points[0].x,
+            points[0].y,
+            (points[1].x - points[0].x).max(1),
+            (points[1].y - points[0].y).max(1),
+        ))
+    }
+
+    /// 原生全屏会话在退出全屏后不做 SetParent（mstsc 会抢回几何），
+    /// 改为把它当作无框置顶窗口精确盖在对应卡片位置，视觉上就是回到框内实时显示。
+    /// 把目标卡片滚动到可见区域并选中，然后重新摆放所有预览。
+    unsafe fn reveal_card(&mut self, index: usize) {
+        let Some((list, _, _, _, _)) = self.card_rect(index) else {
+            return;
+        };
+        let row = self.visible.iter().position(|value| *value == index).unwrap_or(0);
+        let item = row / 2;
+        let _ = SendMessageW(list, LB_SETTOPINDEX, item, 0);
+        let _ = SendMessageW(list, LB_SETCURSEL, item, 0);
+        self.selected_card_list = list;
+        self.layout_card_previews();
+        let _ = InvalidateRect(list, std::ptr::null(), 1);
+    }
+
     unsafe fn layout_remote(&mut self) {
         self.show_manager_controls(false);
-        self.show_remote_controls(false);
         let monitor = MonitorFromWindow(self.window, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -735,6 +847,12 @@ impl App {
         }
         let host_width = (info.rcMonitor.right - info.rcMonitor.left).max(1);
         let host_height = (info.rcMonitor.bottom - info.rcMonitor.top).max(1);
+        // 4/9 网格铺的是「桌面工作区」而不是整个显示器：
+        // 底部要留出用户自己的任务栏，缺画面的格子直接露出他的桌面。
+        let work_left = info.rcWork.left;
+        let work_top = info.rcWork.top;
+        let work_width = (info.rcWork.right - info.rcWork.left).max(1);
+        let work_height = (info.rcWork.bottom - info.rcWork.top).max(1);
         let capacity = if self.fullscreen_tile.is_some() {
             1
         } else {
@@ -754,59 +872,84 @@ impl App {
             self.view_mode.columns()
         };
         let rows = ((capacity as i32 + columns - 1) / columns).max(1);
-        let gap = 6;
-        let cell_width = ((((host_width - gap * (columns - 1)) / columns)
-            .min(((host_height - gap * (rows - 1)) * 16 / 9) / columns))
-            / 16
-            * 16)
-            .max(16);
-        let cell_height = (cell_width * 9 / 16).max(1);
-        let grid_width = cell_width * columns + gap * (columns - 1);
-        let grid_height = cell_height * rows + gap * (rows - 1);
-        let start_x = info.rcMonitor.left + ((host_width - grid_width) / 2).max(0);
-        let start_y = info.rcMonitor.top + ((host_height - grid_height) / 2).max(0);
+        let (cell_width, cell_height, start_x, start_y) = if capacity == 1 {
+            (
+                host_width,
+                host_height,
+                info.rcMonitor.left,
+                info.rcMonitor.top,
+            )
+        } else {
+            (
+                (work_width / columns).max(16),
+                (work_height / rows).max(16),
+                work_left,
+                work_top,
+            )
+        };
 
         for (slot, &position) in visible.iter().enumerate() {
             let Some(tile) = self.remote_tiles.get(position) else {
                 continue;
             };
-            self.set_tile_top_level(tile, true);
+            self.set_session_top_level(tile, true);
+            let target = if tile.session != 0 {
+                tile.session
+            } else {
+                tile.host
+            };
+            // 最小化回来的会话要先还原，否则 SetWindowPos+SHOWWINDOW 不会把它显示出来。
+            if tile.session != 0 && IsIconic(tile.session) != 0 {
+                let _ = ShowWindow(tile.session, SW_RESTORE);
+            }
             let column = slot as i32 % columns;
             let row = slot as i32 / columns;
-            let x = start_x + column * (cell_width + gap);
-            let y = start_y + row * (cell_height + gap);
+            let x = start_x + column * cell_width;
+            let y = start_y + row * cell_height;
+            // 最后一列/行吸收除不尽的余数，避免右边和下边漏出 1~2px 的缝。
+            let (width, height) = if capacity == 1 {
+                (cell_width, cell_height)
+            } else {
+                (
+                    cell_width
+                        + if column == columns - 1 {
+                            (work_width - cell_width * columns).max(0)
+                        } else {
+                            0
+                        },
+                    cell_height
+                        + if row == rows - 1 {
+                            (work_height - cell_height * rows).max(0)
+                        } else {
+                            0
+                        },
+                )
+            };
             let _ = SetWindowPos(
-                tile.host,
+                target,
                 -1,
                 x,
                 y,
-                cell_width,
-                cell_height,
+                width,
+                height,
                 SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
-            if tile.session != 0 {
-                let style = GetWindowLongPtrW(tile.session, GWL_STYLE) as u32;
-                let _ = SetWindowLongPtrW(
-                    tile.session,
-                    GWL_STYLE,
-                    (style & !(WS_MAXIMIZE | WS_VSCROLL | WS_HSCROLL)) as isize,
-                );
-                let _ = SetWindowPos(
-                    tile.session,
-                    0,
-                    0,
-                    0,
-                    cell_width,
-                    cell_height,
-                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOSENDCHANGING,
-                );
-            }
         }
 
         for (position, tile) in self.remote_tiles.iter().enumerate() {
             if !visible.contains(&position) {
+                if tile.session != 0 && GetParent(tile.session) == 0 {
+                    let _ = ShowWindow(tile.session, SW_HIDE);
+                }
                 let _ = ShowWindow(tile.host, SW_HIDE);
             }
+        }
+        // 远程窗口刚被提到置顶带，连接栏要再提一次，否则被画面盖住（看起来就像"链接框没了"）。
+        if capacity == 1
+            && self.fullscreen_single_tile().is_some()
+            && bar::is_visible(self.connection_bar)
+        {
+            bar::raise(self.connection_bar);
         }
     }
 
@@ -835,8 +978,40 @@ impl App {
         }
     }
 
+    unsafe fn set_session_top_level(&self, tile: &RemoteTile, top_level: bool) {
+        if tile.session == 0 {
+            self.set_tile_top_level(tile, top_level);
+            return;
+        }
+        if top_level {
+            let style = (WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS) as isize;
+            let extended = (WS_EX_TOPMOST | WS_EX_TOOLWINDOW) as isize;
+            if GetParent(tile.session) != 0
+                || GetWindowLongPtrW(tile.session, GWL_STYLE) != style
+                || GetWindowLongPtrW(tile.session, GWL_EXSTYLE) != extended
+            {
+                let _ = SetParent(tile.session, 0);
+                let _ = SetWindowLongPtrW(tile.session, GWL_STYLE, style);
+                let _ = SetWindowLongPtrW(tile.session, GWL_EXSTYLE, extended);
+            }
+            let _ = ShowWindow(tile.host, SW_HIDE);
+        } else {
+            let style = tile.child_style as isize;
+            let extended = tile.child_exstyle as isize;
+            if GetParent(tile.session) != tile.host
+                || GetWindowLongPtrW(tile.session, GWL_STYLE) != style
+                || GetWindowLongPtrW(tile.session, GWL_EXSTYLE) != extended
+            {
+                let _ = SetParent(tile.session, tile.host);
+                let _ = SetWindowLongPtrW(tile.session, GWL_STYLE, style);
+                let _ = SetWindowLongPtrW(tile.session, GWL_EXSTYLE, extended);
+            }
+        }
+    }
+
     unsafe fn restore_tile_hosts(&mut self) {
         for tile in &self.remote_tiles {
+            self.set_session_top_level(tile, false);
             self.set_tile_top_level(tile, false);
         }
     }
@@ -882,17 +1057,6 @@ impl App {
         }
     }
 
-    unsafe fn show_remote_controls(&self, show: bool) {
-        for control in [
-            self.remote_host,
-            self.remote_back,
-            self.remote_fullscreen,
-            self.remote_title,
-        ] {
-            let _ = ShowWindow(control, if show { SW_SHOW } else { SW_HIDE });
-        }
-    }
-
     unsafe fn create_remote_tile(&mut self, index: usize) {
         let host = CreateWindowExW(
             0,
@@ -915,10 +1079,12 @@ impl App {
             host,
             session: 0,
             previous_proc: 0,
+            child_style: 0,
+            child_exstyle: 0,
+            label: String::new(),
         });
         self.session_settle_until = Instant::now() + Duration::from_secs(5);
         self.show_manager_controls(true);
-        self.show_remote_controls(false);
         if !self.fullscreen {
             self.windowed_style = GetWindowLongPtrW(self.window, GWL_STYLE);
             self.windowed_placement = WINDOWPLACEMENT {
@@ -931,6 +1097,12 @@ impl App {
     }
 
     unsafe fn attach_remote(&mut self, root: usize, session: HWND) {
+        {
+            use std::io::Write;
+            if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("rdpdock-attach-trace.log")) {
+                let _ = writeln!(log, "attach root={root} session={session}");
+            }
+        }
         if session == 0 || IsWindow(session) == 0 || root == 0 {
             return;
         }
@@ -945,6 +1117,7 @@ impl App {
             .pending_fullscreen
             .remove(&(root as u64))
             .unwrap_or(false);
+        let app_pointer = self as *mut App as *mut c_void;
         let Some(tile) = self.remote_tiles.get_mut(tile_index) else {
             return;
         };
@@ -966,30 +1139,51 @@ impl App {
             | WS_VISIBLE
             | WS_CLIPCHILDREN
             | WS_CLIPSIBLINGS;
-        let _ = SetWindowLongPtrW(session, GWL_STYLE, child_style as isize);
         let extended = GetWindowLongPtrW(session, GWL_EXSTYLE) as u32;
-        let _ = SetWindowLongPtrW(
-            session,
-            GWL_EXSTYLE,
-            (extended & !(WS_EX_APPWINDOW | WS_EX_TOOLWINDOW)) as isize,
-        );
-        let _ = SetParent(session, tile.host);
-        tile.previous_proc = SetWindowLongPtrW(
-            session,
-            GWLP_WNDPROC,
-            remote_session_wndproc as *const () as isize,
-        );
+        let child_exstyle = extended & !(WS_EX_APPWINDOW | WS_EX_TOOLWINDOW);
+        tile.child_style = child_style;
+        tile.child_exstyle = child_exstyle;
         self.active_session = session;
         self.active_root = root as u64;
         if let Some(connection) = self.connections.get(tile.index) {
             set_text(self.remote_title, connection.display_name());
         }
-        self.layout();
-        if auto_fullscreen && !self.fullscreen {
-            self.enter_fullscreen(Some(tile_index));
+        if auto_fullscreen {
+            self.fullscreen = true;
+            self.fullscreen_tile = Some(tile_index);
+            self.show_manager_controls(false);
+            self.layout();
+            self.apply_fullscreen_backdrop();
+            // 自己画连接栏（mstsc 窗口模式下没有原生连接栏）。
+            let label = self
+                .remote_tiles
+                .get(tile_index)
+                .map(|tile| bar::short_label(&tile.label))
+                .unwrap_or_default();
+            bar::show(self.connection_bar, session, &label);
+            self.bar_expected = true;
+            self.sync_hotkeys();
+            session::activate_remote_window(session);
+            return;
         }
-        let _ = SetForegroundWindow(session);
-        let _ = SetFocus(session);
+        let _ = SetWindowLongPtrW(session, GWL_STYLE, child_style as isize);
+        let _ = SetWindowLongPtrW(session, GWL_EXSTYLE, child_exstyle as isize);
+        let parent_result = SetParent(session, tile.host);
+        {
+            use std::io::Write;
+            if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("rdpdock-attach-trace.log")) {
+                let _ = writeln!(log, "parent session={session} host={} result={parent_result} error={}", tile.host, GetLastError());
+            }
+        }
+        let _ = SetPropW(session, RDPDOCK_APP_PROPERTY.as_ptr(), app_pointer);
+        tile.previous_proc = SetWindowLongPtrW(
+            session,
+            GWLP_WNDPROC,
+            remote_session_wndproc as *const () as isize,
+        );
+        self.layout();
+        session::activate_remote_window(session);
+        self.sync_hotkeys();
     }
 
     unsafe fn detach_remote(&mut self, root: usize) {
@@ -1011,6 +1205,7 @@ impl App {
         }
         let tile = self.remote_tiles.remove(position);
         if tile.session != 0 && IsWindow(tile.session) != 0 && tile.previous_proc != 0 {
+            let _ = RemovePropW(tile.session, RDPDOCK_APP_PROPERTY.as_ptr());
             let _ = SetWindowLongPtrW(tile.session, GWLP_WNDPROC, tile.previous_proc);
         }
         let _ = DestroyWindow(tile.host);
@@ -1054,10 +1249,75 @@ impl App {
         self.active_root = 0;
         self.last_action = None;
         self.fullscreen_tile = None;
-        self.show_remote_controls(false);
         self.show_manager_controls(true);
         self.layout();
+        let _ = ShowWindow(self.window, SW_RESTORE);
         let _ = SetForegroundWindow(self.window);
+    }
+
+    /// 当前是不是 4/9 自绘网格全屏（而不是单画面全屏）。
+    ///
+    /// 这种模式下 RDPDock 主窗口要整个隐藏：远程画面是顶层 TOPMOST 窗口，
+    /// 画面摆不到的格子交给用户自己的桌面去显示。
+    fn is_grid_fullscreen(&self) -> bool {
+        self.fullscreen && self.fullscreen_tile.is_none() && self.view_mode != ViewMode::One
+    }
+
+    /// 按当前全屏形态摆主窗口：
+    /// - 4/9 网格：整个隐藏，空出来的格子露出用户自己的桌面；
+    /// - 单画面：压到最底层（远程画面是 TOPMOST，盖住它），任务栏按钮还在。
+    ///
+    /// 视图切换（1↔4↔9）也要调用它，否则"先进全屏、再切 4 屏"时主窗口会留在屏幕上，
+    /// 挡住本该露出桌面的格子。
+    unsafe fn apply_fullscreen_backdrop(&mut self) {
+        if !self.fullscreen {
+            return;
+        }
+        if self.is_grid_fullscreen() {
+            let _ = ShowWindow(self.window, SW_HIDE);
+            return;
+        }
+        if IsWindowVisible(self.window) == 0 {
+            let _ = ShowWindow(self.window, SW_SHOWNOACTIVATE);
+        }
+        let _ = SetWindowPos(
+            self.window,
+            1, // HWND_BOTTOM
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+
+    /// 全屏状态下实际只显示一个远程画面时，返回该画面的 tile 序号。
+    ///
+    /// 两条路都会走到单画面全屏：
+    /// - 双击卡片连接：`fullscreen_tile = Some(i)`；
+    /// - 管理界面点「全屏」按钮：`enter_fullscreen(None)`，fullscreen_tile 是 None，
+    ///   但 ViewMode::One 的容量就是 1，layout_remote 只会摆第一个画面。
+    /// 之前只认 fullscreen_tile，导致后一条路连接栏不显示。
+    fn fullscreen_single_tile(&self) -> Option<usize> {
+        if !self.fullscreen {
+            return None;
+        }
+        if let Some(index) = self.fullscreen_tile {
+            return (index < self.remote_tiles.len()).then_some(index);
+        }
+        if self.view_mode == ViewMode::One && !self.remote_tiles.is_empty() {
+            return Some(0);
+        }
+        None
+    }
+
+    /// 单画面全屏不用任何热键：操作全部走自绘连接栏，按键原样送到远程。
+    /// 本机管理界面和 4/9 网格（窗口模式）保留全局热键。
+    fn sync_hotkeys(&self) {
+        let suspend = self.fullscreen && self.fullscreen_single_tile().is_some();
+        if suspend != session::hotkeys_suspended() {
+            session::set_hotkeys_suspended(self.window, suspend, &self.settings.shortcuts);
+        }
     }
 
     unsafe fn enter_fullscreen(&mut self, tile: Option<usize>) {
@@ -1087,7 +1347,6 @@ impl App {
         self.fullscreen_tile = tile;
         self.session_settle_until = Instant::now() + Duration::from_secs(5);
         self.show_manager_controls(false);
-        self.show_remote_controls(false);
         for control in [
             self.remote_back,
             self.remote_fullscreen,
@@ -1099,25 +1358,58 @@ impl App {
         ] {
             let _ = ShowWindow(control, SW_HIDE);
         }
-        let _ = ShowWindow(self.window, SW_HIDE);
         self.layout();
-        if let Some(tile) = self
-            .fullscreen_tile
-            .and_then(|index| self.remote_tiles.get(index))
-        {
-            if tile.session != 0 {
-                let _ = SetForegroundWindow(tile.session);
-                let _ = SetFocus(tile.session);
+        self.bar_expected = self.fullscreen_single_tile().is_some();
+        if let Some(index) = self.fullscreen_single_tile() {
+            if let Some(tile) = self.remote_tiles.get(index) {
+                // 单画面全屏：显示我们自己的连接栏（mstsc 窗口模式下没有原生连接栏）。
+                bar::show(
+                    self.connection_bar,
+                    tile.session,
+                    &bar::short_label(&tile.label),
+                );
             }
         }
+        let target_session = self
+            .fullscreen_tile
+            .and_then(|index| self.remote_tiles.get(index))
+            .map(|tile| tile.session)
+            .filter(|session| *session != 0)
+            .or_else(|| {
+                self.remote_tiles
+                    .iter()
+                    .find(|tile| tile.session == self.active_session)
+                    .map(|tile| tile.session)
+            })
+            .or_else(|| {
+                self.remote_tiles
+                    .iter()
+                    .find(|tile| tile.session != 0)
+                    .map(|tile| tile.session)
+            })
+            .unwrap_or(0);
+        if target_session != 0 {
+            session::activate_remote_window(target_session);
+        }
+        // 单画面全屏：把主窗口压到最底层，远程画面（TOPMOST）铺满整屏盖住它，
+        // 任务栏按钮还能点回来。网格全屏上面已经隐藏过，这里不再动它。
+        self.apply_fullscreen_backdrop();
+        self.sync_hotkeys();
     }
 
     unsafe fn exit_fullscreen(&mut self) {
         if !self.fullscreen {
             return;
         }
+        // 单画面视图下点「全屏」进入时 fullscreen_tile 是 None，
+        // 这里补上真实画面序号，退出后能把对应卡片滚回可见区域。
+        let focused = self.fullscreen_single_tile().or(self.fullscreen_tile);
+        self.bar_expected = false;
+        trace_ui("bar hide exit_fullscreen");
+        bar::hide(self.connection_bar);
         self.fullscreen = false;
-        self.fullscreen_tile = None;
+        self.sync_hotkeys();
+        // 保留目标框索引，下面据此把卡片滚动到可见区域。
         self.session_settle_until = Instant::now() + Duration::from_secs(3);
         self.restore_tile_hosts();
         let _ = SetWindowLongPtrW(self.window, GWL_STYLE, self.windowed_style);
@@ -1129,8 +1421,10 @@ impl App {
         let _ = SetWindowPlacement(self.window, &mut self.windowed_placement);
         let _ = ShowWindow(self.window, SW_RESTORE);
         self.show_manager_controls(true);
-        self.show_remote_controls(false);
         self.layout();
+        if let Some(index) = focused {
+            self.reveal_card(index);
+        }
         let _ = SetForegroundWindow(self.window);
     }
 
@@ -1143,13 +1437,13 @@ impl App {
         self.active_root = self.remote_tiles[position].root;
         self.active_session = session;
         if session != 0 {
-            let _ = SetForegroundWindow(session);
-            let _ = SetFocus(session);
+            session::focus_remote_input(session);
         }
         Some(position)
     }
 
     unsafe fn handle_session_action(&mut self, action: usize) {
+        trace_ui(&format!("action={action} fullscreen={} iconic={}", self.fullscreen, IsIconic(self.window)));
         let now = Instant::now();
         if self.last_action.is_some_and(|(previous, time)| {
             previous == action && now.duration_since(time) < std::time::Duration::from_millis(800)
@@ -1161,7 +1455,17 @@ impl App {
             session::ACTION_MINIMIZE => {
                 let resume_fullscreen = self.fullscreen.then_some(self.fullscreen_tile);
                 if self.fullscreen {
-                    self.exit_fullscreen();
+                    self.restore_fullscreen_after_minimize = true;
+                    self.restore_fullscreen_tile = self.fullscreen_tile;
+                    bar::hide(self.connection_bar);
+                    for tile in &self.remote_tiles {
+                        if tile.session != 0 && GetParent(tile.session) == 0 {
+                            // 用最小化代替隐藏：隐藏后再显示，mstsc 的画面会一直黑着。
+                            let _ = ShowWindow(tile.session, SW_MINIMIZE);
+                        }
+                    }
+                    let _ = ShowWindow(self.window, SW_MINIMIZE);
+                    return;
                 }
                 if let Some(tile) = resume_fullscreen {
                     self.restore_fullscreen_after_minimize = true;
@@ -1170,15 +1474,39 @@ impl App {
                 let _ = ShowWindow(self.window, SW_MINIMIZE);
             }
             session::ACTION_RESTORE => {
-                if self.fullscreen {
+                if IsIconic(self.window) != 0 || self.restore_fullscreen_after_minimize {
+                    // 最小化时“还原”只负责恢复窗口；WM_SIZE 会把远程画面带回原全屏。
+                    // 之前未置位时会误走 enter_fullscreen，导致最小化后按键看起来没反应。
+                    let _ = ShowWindow(self.window, SW_RESTORE);
+                } else if self.fullscreen {
                     self.exit_fullscreen();
                 } else {
                     self.enter_fullscreen(None);
                 }
             }
+            session::ACTION_CONNECTION_BAR => {
+                // “显示连接栏”快捷键：显示我们自绘的那条（不再依赖 mstsc 原生连接栏）。
+                if let Some(tile) = self
+                    .fullscreen_single_tile()
+                    .and_then(|index| self.remote_tiles.get(index))
+                {
+                    self.bar_expected = true;
+                    bar::show(
+                        self.connection_bar,
+                        tile.session,
+                        &bar::short_label(&tile.label),
+                    );
+                }
+            }
+            session::ACTION_HIDE_BAR => {
+                // 连接栏上的「收起」：只藏这条栏，会话和全屏都不动。
+                self.bar_expected = false;
+                trace_ui("bar hide action:hide_bar");
+                bar::hide(self.connection_bar);
+            }
             session::ACTION_CLOSE => {
                 let root = self
-                    .fullscreen_tile
+                    .fullscreen_single_tile()
                     .and_then(|index| self.remote_tiles.get(index))
                     .map(|tile| tile.root)
                     .or_else(|| {
@@ -1388,8 +1716,42 @@ impl App {
         }
     }
 
+    /// 连接快捷键（Ctrl+1..0）的统一入口，管理界面和远程画面在前台时都走这里。
+    /// 已经连着的连接不再开第二个 mstsc，直接把那个画面提到前面。
+    fn open_connection(&mut self, index: usize) {
+        let Some(&connection) = self.visible.get(index) else {
+            trace_ui(&format!(
+                "connect shortcut index={index} ignored, visible={}",
+                self.visible.len()
+            ));
+            return;
+        };
+        trace_ui(&format!(
+            "connect shortcut index={index} connection={connection} fullscreen={}",
+            self.fullscreen
+        ));
+        if let Some(position) = self
+            .remote_tiles
+            .iter()
+            .position(|tile| tile.index == connection && tile.session != 0)
+        {
+            let host = self.remote_tiles[position].host;
+            let session = self.remote_tiles[position].session;
+            unsafe {
+                self.focus_tile(host);
+                if session != 0 {
+                    session::activate_remote_window(session);
+                }
+            }
+            return;
+        }
+        let fullscreen = self.fullscreen;
+        self.start_connection(connection, fullscreen);
+    }
+
     fn start_connection(&mut self, index: usize, fullscreen: bool) -> bool {
         let Some(mut connection) = self.connections.get(index).cloned() else {
+            trace_ui(&format!("start_connection index={index} missing"));
             return false;
         };
         if connection.address.trim().is_empty() {
@@ -1397,9 +1759,28 @@ impl App {
             self.open_editor(connection, false);
             return false;
         }
-        connection.document.set_int("screen mode id", Some(1));
-        connection.document.set_int("displayconnectionbar", Some(0));
+        // 统一用窗口模式连接：屏幕尺寸照样按显示器分辨率协商（desktopwidth/height），
+        // 但 mstsc 窗口本身是普通窗口，才能被 RDPDock 无框全屏、缩小、塞回卡片。
+        connection
+            .document
+            .set_int("screen mode id", Some(1));
+        // keyboardhook=1：Windows 键组合（Win+Shift+S 截图等）一律发到远程计算机。
+        // 之前是 2（仅原生全屏），而 RDPDock 的全屏不是 mstsc 原生全屏，导致远程收不到。
+        connection
+            .document
+            .set_int("keyboardhook", Some(1));
+        // 连接栏由 RDPDock 自己画，关闭 mstsc 原生的那条，避免出现两条。
+        connection
+            .document
+            .set_int("displayconnectionbar", Some(0));
+        let _ = fullscreen;
+        connection.document.set_int("pinconnectionbar", Some(0));
         connection.document.set_int("smart sizing", Some(1));
+        // 动态分辨率更新：窗口被 RDPDock 摆到格子大小后，让 mstsc 把远程会话
+        // 分辨率同步成窗口大小，而不是等比缩放留黑边。
+        connection
+            .document
+            .set_int("dynamic resolution", Some(1));
         let (desktop_width, desktop_height) = self.remote_cell_size();
         connection
             .document
@@ -1414,6 +1795,7 @@ impl App {
         let tile_index = self.remote_tiles.len();
         match session::connect(self.window, &connection.path) {
             Ok(root) => {
+                trace_ui(&format!("start_connection index={index} root={root}"));
                 self.connecting_roots.insert(root, tile_index);
                 self.pending_fullscreen.insert(root, fullscreen);
                 unsafe {
@@ -1421,16 +1803,27 @@ impl App {
                 }
                 if let Some(tile) = self.remote_tiles.last_mut() {
                     tile.root = root;
+                    tile.label = if connection.name.trim().is_empty() {
+                        connection.address.clone()
+                    } else {
+                        connection.name.clone()
+                    };
                 }
                 true
             }
-            Err(_) => {
+            Err(error) => {
+                trace_ui(&format!("start_connection index={index} failed: {error}"));
                 self.message("无法启动 Windows 远程桌面。", false);
                 false
             }
         }
     }
 
+    /// 给远程会话协商「和它将要显示的位置一样大」的桌面分辨率。
+    ///
+    /// 4/9 屏时一个格子只有屏幕的 1/4、1/9，如果还按整屏分辨率去协商，
+    /// mstsc 只能等比缩放画面，宽高比对不上就会在左右各留一条黑边
+    /// （1920×1080 的画面塞进 960×516 的格子，左右各约 21px）。
     fn remote_cell_size(&self) -> (i32, i32) {
         let mut width = 1280;
         let mut height = 720;
@@ -1441,11 +1834,24 @@ impl App {
                 ..Default::default()
             };
             if GetMonitorInfoW(monitor, &mut info) != 0 {
-                width = info.rcMonitor.right - info.rcMonitor.left;
-                height = info.rcMonitor.bottom - info.rcMonitor.top;
+                if !self.fullscreen && self.view_mode != ViewMode::One {
+                    // 非全屏时按当前视图的格子给：管理界面点连接 → 4 屏全屏后正好铺满。
+                    let area_width = info.rcWork.right - info.rcWork.left;
+                    let area_height = info.rcWork.bottom - info.rcWork.top;
+                    let columns = self.view_mode.columns();
+                    let rows = ((self.view_mode.capacity() as i32 + columns - 1) / columns).max(1);
+                    // 不要在这里抬下限：9 屏格子只有 640×344，抬到 360 会让远程分辨率
+                    // 比格子高，mstsc 又得等比缩小，两侧黑边又回来了。
+                    width = (area_width / columns).max(200);
+                    height = (area_height / rows).max(200);
+                } else {
+                    width = info.rcMonitor.right - info.rcMonitor.left;
+                    height = info.rcMonitor.bottom - info.rcMonitor.top;
+                }
             }
         }
-        (width.max(640), height.max(360))
+        // 下限只防呆（RDP 最小 200×200），不能比格子大，否则 mstsc 又得缩回去留黑边。
+        (width.max(200), height.max(200))
     }
 
     fn open_editor(&mut self, connection: Connection, is_new: bool) {
@@ -1675,6 +2081,8 @@ impl App {
         if self.shortcut_settings.is_some() || self.editor.is_some() {
             return;
         }
+        // 全局热键会优先抢键，录入框就收不到按键了；先撤掉，关闭时再注册回来。
+        session::unregister_connect_hotkeys(self.window);
         let mut owner_rect = RECT::default();
         let _ = GetWindowRect(self.window, &mut owner_rect);
         let window_width = 760;
@@ -1751,7 +2159,7 @@ impl App {
             let y = if left_column {
                 116 + row as i32 * 34
             } else {
-                116 + row as i32 * 48
+                116 + row as i32 * 40
             };
             let label = create(
                 STATIC_CLASS,
@@ -1777,8 +2185,8 @@ impl App {
             );
         }
         for (offset, text, y) in [
-            (1, "连接快捷键仅在连接管理界面生效。", 364),
-            (2, "远程快捷键在窗口最小化或全屏时继续生效。", 386),
+            (1, "连接快捷键仅在连接管理界面生效。", 348),
+            (2, "远程快捷键在窗口最小化或全屏时继续生效。", 370),
         ] {
             let note = create(
                 STATIC_CLASS,
@@ -1792,6 +2200,38 @@ impl App {
         let error = create(STATIC_CLASS, "", WS_CHILD | WS_VISIBLE, ID_SHORTCUT_ERROR);
         let _ = SendMessageW(error, WM_SETFONT, self.font as usize, 1);
         let _ = MoveWindow(error, 226, 478, 310, 26, 1);
+        let position_label = create(
+            STATIC_CLASS,
+            "原生连接栏位置",
+            WS_CHILD | WS_VISIBLE,
+            ID_SHORTCUT_HINT + 3,
+        );
+        let _ = SendMessageW(position_label, WM_SETFONT, self.font as usize, 1);
+        let _ = MoveWindow(position_label, 420, 404, 130, 28, 1);
+        for (id, text, x, selected) in [
+            (
+                ID_CONTROL_POSITION_TOP,
+                "顶部",
+                550,
+                !self.settings.remote_controls_bottom,
+            ),
+            (
+                ID_CONTROL_POSITION_BOTTOM,
+                "底部",
+                625,
+                self.settings.remote_controls_bottom,
+            ),
+        ] {
+            let radio = create(
+                BUTTON_CLASS,
+                text,
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | 0x0000_0009,
+                id,
+            );
+            let _ = SendMessageW(radio, WM_SETFONT, self.font as usize, 1);
+            let _ = MoveWindow(radio, x, 404, 70, 28, 1);
+            let _ = SendMessageW(radio, BM_SETCHECK, usize::from(selected), 0);
+        }
         for (id, text, x, default) in [
             (ID_SHORTCUT_SAVE, "保存", 24, true),
             (ID_SHORTCUT_CANCEL, "取消", 124, false),
@@ -1819,6 +2259,7 @@ impl App {
             values,
             recording: 0,
             error,
+            remote_controls_bottom: self.settings.remote_controls_bottom,
         });
         let _ = EnableWindow(self.window, 0);
         let _ = ShowWindow(window, SW_SHOW);
@@ -1831,17 +2272,41 @@ impl App {
         let Some(state) = self.shortcut_settings.take() else {
             return;
         };
-        if save && self.settings.shortcuts != state.values {
-            let previous = self.settings.shortcuts;
+        if save
+            && (self.settings.shortcuts != state.values
+                || self.settings.remote_controls_bottom != state.remote_controls_bottom)
+        {
+            let previous_shortcuts = self.settings.shortcuts;
+            let previous_position = self.settings.remote_controls_bottom;
             self.settings.shortcuts = state.values;
+            self.settings.remote_controls_bottom = state.remote_controls_bottom;
             if self.settings.save(&self.base).is_err() {
-                self.settings.shortcuts = previous;
+                self.settings.shortcuts = previous_shortcuts;
+                self.settings.remote_controls_bottom = previous_position;
                 self.message("保存快捷键设置失败。", false);
                 self.shortcut_settings = Some(state);
                 return;
             }
             session::refresh_hotkeys(self.window, &self.settings.shortcuts);
+            session::register_connect_hotkeys(self.window, &self.settings.shortcuts);
+            // 「控制条位置」改了：自绘连接栏跟着换边，并回到该边的默认横向位置。
+            bar::set_bottom(self.settings.remote_controls_bottom);
+            if bar::is_visible(self.connection_bar) {
+                if let Some(tile) = self
+                    .fullscreen_single_tile()
+                    .and_then(|index| self.remote_tiles.get(index))
+                {
+                    bar::show(
+                        self.connection_bar,
+                        tile.session,
+                        &bar::short_label(&tile.label),
+                    );
+                }
+            }
         }
+        // 关掉设置窗口后恢复连接快捷键（哪怕没改动，前面 open 时撤掉过）。
+        session::register_connect_hotkeys(self.window, &self.settings.shortcuts);
+        self.sync_hotkeys();
         unsafe {
             let _ = DestroyWindow(state.window);
             let _ = EnableWindow(state.owner, 1);
@@ -2010,7 +2475,7 @@ impl App {
                 self.start_connection(index, false);
             }
             8 => {
-                self.connect_index(index);
+                self.start_connection(index, true);
             }
             2 => self.open_editor(connection, false),
             3 => self.pin_connection(index),
@@ -2235,9 +2700,9 @@ impl App {
             COLOR_MUTED,
         );
         let hint = if connection.pinned {
-            "★ 双击全屏 · 右键更多"
+            "★ 双击框内打开 · 右键更多"
         } else {
-            "双击全屏 · 右键更多"
+            "双击框内打开 · 右键更多"
         };
         draw_text(
             draw.hDC,
@@ -2471,7 +2936,39 @@ impl Drop for App {
     }
 }
 
+fn claim_single_instance() -> std::io::Result<Option<isize>> {
+    let name = wide("Local\\RDPDock.SingleInstance");
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    if handle == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return Ok(None);
+    }
+    Ok(Some(handle))
+}
+
 pub fn run() -> std::io::Result<()> {
+    let _single_instance = claim_single_instance()?;
+    if _single_instance.is_none() {
+        let message: Vec<u16> = "RDPDock 已经在运行，请使用已经打开的窗口。"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let title = wide("RDP Dock");
+        unsafe {
+            crate::win32::MessageBoxW(
+                0,
+                message.as_ptr(),
+                title.as_ptr(),
+                crate::win32::MB_ICONINFORMATION | crate::win32::MB_OK,
+            );
+        }
+        return Ok(());
+    }
     unsafe {
         let hinstance = GetModuleHandleW(std::ptr::null());
         if hinstance == 0 {
@@ -2585,10 +3082,66 @@ unsafe extern "system" fn main_wndproc(
     let app = &mut *app;
     match message {
         WM_SIZE => {
+            if wparam == SIZE_MINIMIZED {
+                // 顶层远程窗口不会随主窗口自动最小化，显式收起；
+                // 它们都是 TOOLWINDOW，不占任务栏，所以任务栏只剩 RDPDock 一个按钮。
+                if app.fullscreen {
+                    app.restore_fullscreen_after_minimize = true;
+                    app.restore_fullscreen_tile = app.fullscreen_tile;
+                }
+                bar::hide(app.connection_bar);
+                for tile in &app.remote_tiles {
+                    let _ = ShowWindow(tile.host, SW_HIDE);
+                    if tile.session != 0 && GetParent(tile.session) == 0 {
+                        // 顶层远程窗口不会跟着主窗口最小化，这里让它一起最小化
+                        // （不要用 SW_HIDE，隐藏再显示 mstsc 画面会变黑）。
+                        let _ = ShowWindow(tile.session, SW_MINIMIZE);
+                    }
+                }
+                return 0;
+            }
             if wparam == SIZE_RESTORED && app.restore_fullscreen_after_minimize {
                 app.restore_fullscreen_after_minimize = false;
                 let tile = app.restore_fullscreen_tile.take();
-                app.enter_fullscreen(tile);
+                if app.fullscreen {
+                    app.session_settle_until = Instant::now() + Duration::from_secs(5);
+                    for tile in &app.remote_tiles {
+                        if tile.session != 0 {
+                            let _ = ShowWindow(tile.session, SW_RESTORE);
+                            let _ = ShowWindow(tile.session, SW_SHOW);
+                        }
+                    }
+                    app.layout_remote();
+                    let target = tile
+                        .or_else(|| {
+                            app.remote_tiles
+                                .iter()
+                                .position(|tile| tile.session == app.active_session)
+                        })
+                        .and_then(|index| app.remote_tiles.get(index))
+                        .map(|tile| tile.session)
+                        .unwrap_or(0);
+                    if target != 0 {
+                        session::activate_remote_window(target);
+                    }
+                    if let Some(tile) = app
+                        .fullscreen_single_tile()
+                        .or(tile)
+                        .and_then(|index| app.remote_tiles.get(index))
+                    {
+                        app.bar_expected = app.fullscreen_single_tile().is_some();
+                        bar::show(
+                            app.connection_bar,
+                            tile.session,
+                            &bar::short_label(&tile.label),
+                        );
+                    }
+                    // 网格全屏要让出桌面（主窗口隐藏）；单画面全屏压到最底层，
+                    // 远程画面（TOPMOST）盖住它，任务栏按钮还能点回来。
+                    app.apply_fullscreen_backdrop();
+                } else {
+                    app.enter_fullscreen(tile);
+                }
                 return 0;
             }
             app.layout();
@@ -2687,6 +3240,27 @@ unsafe extern "system" fn main_wndproc(
                         _ => ViewMode::Nine,
                     };
                     app.layout();
+                    // 全屏时切换视图：单画面要重新亮出连接栏，4/9 网格要收起。
+                    if app.fullscreen {
+                        if let Some(tile) = app
+                            .fullscreen_single_tile()
+                            .and_then(|index| app.remote_tiles.get(index))
+                        {
+                            app.bar_expected = true;
+                            bar::show(
+                                app.connection_bar,
+                                tile.session,
+                                &bar::short_label(&tile.label),
+                            );
+                        } else {
+                            app.bar_expected = false;
+                            trace_ui("bar hide view:grid");
+                            bar::hide(app.connection_bar);
+                        }
+                        // 1↔4↔9 之间切：主窗口该藏就藏、该压底就压底。
+                        // 否则"先进全屏再切 4 屏"会留下主窗口挡住本该露桌面的格子。
+                        app.apply_fullscreen_backdrop();
+                    }
                 }
                 ID_VIEW_FULLSCREEN => app.enter_fullscreen(None),
                 ID_ADD => {
@@ -2812,9 +3386,71 @@ unsafe extern "system" fn main_wndproc(
             SetBkMode(wparam as isize, TRANSPARENT);
             return app.white_brush as isize;
         }
+        WM_POWERBROADCAST => {
+            let event = wparam as u32;
+            if matches!(
+                event,
+                PBT_APMSUSPEND | PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC
+            ) {
+                if event != PBT_APMSUSPEND {
+                    session::refresh_hotkeys(window, &app.settings.shortcuts);
+                }
+            }
+            return 0;
+        }
         WM_TIMER => {
-            session::ensure_hotkeys(app.window);
-            if !app.remote_tiles.is_empty() && Instant::now() < app.session_settle_until {
+            // 单画面全屏禁用全部热键；窗口模式（含 4/9 屏）才启用。
+            app.sync_hotkeys();
+            // 连接栏被「收起」后不用键盘：鼠标移到屏幕底边即可唤回；不注入任何按键。
+            if app.fullscreen
+                && app.fullscreen_single_tile().is_some()
+                && !app.bar_expected
+            {
+                let mut cursor = POINT::default();
+                if GetCursorPos(&mut cursor) != 0
+                    && cursor.y >= GetSystemMetrics(SM_CYSCREEN) - 2
+                {
+                    if let Some(tile) = app
+                        .fullscreen_single_tile()
+                        .and_then(|index| app.remote_tiles.get(index))
+                    {
+                        trace_ui("bar restore by mouse");
+                        bar::show(
+                            app.connection_bar,
+                            tile.session,
+                            &bar::short_label(&tile.label),
+                        );
+                        app.bar_expected = true;
+                    }
+                }
+            }
+            if app.fullscreen && IsIconic(app.window) == 0 {
+                // 自绘连接栏兜底：单画面全屏时如果它被系统/别的置顶窗口藏起来或压住，
+                // 250ms 内一定重新显示并压回置顶带最前。用户主动点了「收起」时
+                // bar_expected 是 false，不会被这条逻辑强行弹出来（Ctrl+Num4 可再叫回）。
+                if app.bar_expected {
+                    if let Some(tile) = app
+                        .fullscreen_single_tile()
+                        .and_then(|index| app.remote_tiles.get(index))
+                    {
+                        if bar::is_visible(app.connection_bar) {
+                            bar::raise(app.connection_bar);
+                        } else {
+                            trace_ui("bar restore by timer");
+                            bar::show(
+                                app.connection_bar,
+                                tile.session,
+                                &bar::short_label(&tile.label),
+                            );
+                        }
+                    }
+                }
+            }
+            if app.fullscreen
+                && IsIconic(app.window) == 0
+                && !app.remote_tiles.is_empty()
+                && Instant::now() < app.session_settle_until
+            {
                 if app.fullscreen {
                     app.layout_remote();
                 } else {
@@ -2843,6 +3479,16 @@ unsafe extern "system" fn main_wndproc(
             app.handle_session_action(wparam);
             return 0;
         }
+        session::WM_OPEN_SHORTCUT_SETTINGS => {
+            // 从全屏远程回到管理界面并打开快捷键设置（右键连接栏触发）。
+            if app.fullscreen {
+                app.exit_fullscreen();
+            }
+            let _ = ShowWindow(window, SW_RESTORE);
+            let _ = SetForegroundWindow(window);
+            app.open_shortcut_settings();
+            return 0;
+        }
         WM_REMOTE_CONTEXT => {
             app.remote_context_menu(
                 wparam as u64,
@@ -2854,6 +3500,15 @@ unsafe extern "system" fn main_wndproc(
             return 0;
         }
         WM_HOTKEY => {
+            trace_ui(&format!("WM_HOTKEY id={wparam}"));
+            // 双保险：单画面全屏时即使有迟到的 WM_HOTKEY 也不执行任何动作。
+            if session::hotkeys_suspended() {
+                return 0;
+            }
+            if let Some(index) = session::connect_index_from_hotkey(wparam) {
+                app.open_connection(index);
+                return 0;
+            }
             let action = session::hotkey_action(wparam);
             if action != 0 {
                 session::handle_action(app.window, action);
@@ -2871,6 +3526,7 @@ unsafe extern "system" fn main_wndproc(
         }
         WM_DESTROY => {
             session::disconnect_all(app.window);
+            session::shutdown_hotkeys(app.window);
             PostQuitMessage(0);
             return 0;
         }
@@ -2939,8 +3595,7 @@ unsafe extern "system" fn remote_session_wndproc(
     wparam: usize,
     lparam: isize,
 ) -> LRESULT {
-    let host = GetParent(window);
-    let app = GetWindowLongPtrW(host, GWLP_USERDATA) as *mut App;
+    let app = GetPropW(window, RDPDOCK_APP_PROPERTY.as_ptr()) as *mut App;
     if !app.is_null() {
         let app = &mut *app;
         if message == WM_RBUTTONUP {
@@ -2980,6 +3635,11 @@ unsafe extern "system" fn shortcut_settings_wndproc(
                 ID_SHORTCUT_SAVE => app.close_shortcut_settings(true),
                 ID_SHORTCUT_CANCEL => app.close_shortcut_settings(false),
                 ID_SHORTCUT_RESET => app.reset_shortcuts(),
+                ID_CONTROL_POSITION_TOP | ID_CONTROL_POSITION_BOTTOM => {
+                    if let Some(state) = app.shortcut_settings.as_mut() {
+                        state.remote_controls_bottom = id == ID_CONTROL_POSITION_BOTTOM;
+                    }
+                }
                 _ => {}
             }
             return 0;

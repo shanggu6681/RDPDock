@@ -75,6 +75,7 @@ pub struct AppSettings {
     pub width: i32,
     pub height: i32,
     pub shortcuts: ShortcutSettings,
+    pub remote_controls_bottom: bool,
 }
 
 impl AppSettings {
@@ -92,6 +93,7 @@ impl AppSettings {
                 .filter(|value| *value >= 480)
                 .unwrap_or(620),
             shortcuts: ShortcutSettings::load(&document),
+            remote_controls_bottom: document.integer("remote controls position") != Some(0),
         }
     }
 
@@ -101,6 +103,10 @@ impl AppSettings {
         document.set_int("width", Some(self.width));
         document.set_int("height", Some(self.height));
         self.shortcuts.save(&mut document);
+        document.set_int(
+            "remote controls position",
+            Some(i32::from(self.remote_controls_bottom)),
+        );
         document.write(&base.join("appsettings.data"))
     }
 }
